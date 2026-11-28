@@ -5,15 +5,32 @@ import '../../data/models/song.dart';
 import '../../providers/app_providers.dart';
 
 final playlistsProvider = FutureProvider<List<Playlist>>((ref) {
-  return ref.watch(playlistsDaoProvider).getAll();
+  final dao = ref.watch(playlistsDaoProvider);
+  final sub = dao.changes.listen((_) => ref.invalidateSelf());
+  ref.onDispose(sub.cancel);
+  return dao.getAll();
 });
 
 final playlistSongsProvider =
     FutureProvider.family<List<Song>, int>((ref, playlistId) {
-  return ref.watch(playlistsDaoProvider).getSongs(playlistId);
+  final dao = ref.watch(playlistsDaoProvider);
+  final sub = dao.changes.listen((event) {
+    if (event.playlistId == null || event.playlistId == playlistId) {
+      ref.invalidateSelf();
+    }
+  });
+  ref.onDispose(sub.cancel);
+  return dao.getSongs(playlistId);
 });
 
 final playlistsForSongProvider =
     FutureProvider.family<List<int>, String>((ref, songId) async {
-  return ref.watch(playlistsDaoProvider).playlistsContaining(songId);
+  final dao = ref.watch(playlistsDaoProvider);
+  final sub = dao.changes.listen((event) {
+    if (event.songId == null || event.songId == songId) {
+      ref.invalidateSelf();
+    }
+  });
+  ref.onDispose(sub.cancel);
+  return dao.playlistsContaining(songId);
 });

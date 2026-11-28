@@ -1,7 +1,17 @@
+import 'dart:async';
+
 import 'package:sqflite/sqflite.dart';
 
 import '../models/song.dart';
 import 'app_database.dart';
+
+enum SongChangeKind {
+  liked,
+  playlistMembership,
+  playbackHistory,
+  download,
+  other,
+}
 
 /// CRUD access to the `cached_songs` table.
 class CachedSongsDao {
@@ -9,6 +19,19 @@ class CachedSongsDao {
 
   final AppDatabase _database;
   Database get _db => _database.db;
+
+  final StreamController<SongChangeKind> _changes =
+      StreamController<SongChangeKind>.broadcast();
+
+  /// Broadcasts mutation categories so UI providers and media browser clients
+  /// can refresh automatically when songs change from any entry point.
+  Stream<SongChangeKind> get changes => _changes.stream;
+
+  void _emit(SongChangeKind kind) {
+    if (!_changes.isClosed) {
+      _changes.add(kind);
+    }
+  }
 
   static const _table = 'cached_songs';
 
@@ -18,6 +41,7 @@ class CachedSongsDao {
       song.toMap(),
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
+    _emit(SongChangeKind.other);
   }
 
   Future<Song?> getById(String id) async {
@@ -77,6 +101,7 @@ class CachedSongsDao {
       where: 'id = ?',
       whereArgs: [id],
     );
+    _emit(SongChangeKind.liked);
   }
 
   Future<void> setInPlaylist(String id, bool value) async {
@@ -86,6 +111,7 @@ class CachedSongsDao {
       where: 'id = ?',
       whereArgs: [id],
     );
+    _emit(SongChangeKind.playlistMembership);
   }
 
   Future<void> setLastPlayedNow(String id) async {
@@ -95,6 +121,7 @@ class CachedSongsDao {
       where: 'id = ?',
       whereArgs: [id],
     );
+    _emit(SongChangeKind.playbackHistory);
   }
 
   Future<void> updateFile({
@@ -113,10 +140,12 @@ class CachedSongsDao {
       where: 'id = ?',
       whereArgs: [id],
     );
+    _emit(SongChangeKind.download);
   }
 
   Future<void> deleteById(String id) async {
     await _db.delete(_table, where: 'id = ?', whereArgs: [id]);
+    _emit(SongChangeKind.other);
   }
 
   /// Returns songs eligible for auto-cleanup: older than [olderThan]

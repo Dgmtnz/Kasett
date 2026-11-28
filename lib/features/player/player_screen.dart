@@ -715,6 +715,8 @@ class _LikeButtonState extends ConsumerState<_LikeButton> {
     if (oldWidget.song.id != widget.song.id) {
       _localLiked = null;
       _refreshFromDb();
+    } else if (oldWidget.song.isLiked != widget.song.isLiked) {
+      _localLiked = widget.song.isLiked;
     }
   }
 
@@ -744,6 +746,7 @@ class _LikeButtonState extends ConsumerState<_LikeButton> {
 
   Future<void> _toggle() async {
     final dao = ref.read(cachedSongsDaoProvider);
+    final controller = ref.read(audioPlayerControllerProvider);
     final current = _localLiked ?? widget.song.isLiked;
     final next = !current;
     setState(() {
@@ -757,7 +760,10 @@ class _LikeButtonState extends ConsumerState<_LikeButton> {
       } else {
         await dao.setLiked(widget.song.id, next);
       }
-      ref.invalidate(homeDataProvider);
+      controller.updateSongFlags(widget.song.id, isLiked: next);
+      if (mounted) {
+        ref.invalidate(homeDataProvider);
+      }
     } finally {
       if (mounted) setState(() => _syncing = false);
     }
@@ -790,6 +796,8 @@ class _PlaylistButtonState extends ConsumerState<_PlaylistButton> {
     if (oldWidget.song.id != widget.song.id) {
       _localInPlaylist = null;
       _refreshFromDb();
+    } else if (oldWidget.song.isInPlaylist != widget.song.isInPlaylist) {
+      _localInPlaylist = widget.song.isInPlaylist;
     }
   }
 

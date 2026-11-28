@@ -59,6 +59,7 @@ Future<void> main() async {
       controller: audioController,
       cachedSongsDao: dao,
       playlistsDao: playlistsDao,
+      searchFetcher: (q) => youtubeService.search(q, limit: 10),
     ),
     config: const AudioServiceConfig(
       androidNotificationChannelId: 'com.chincharabincha.audio',

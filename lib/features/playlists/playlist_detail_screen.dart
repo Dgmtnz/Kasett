@@ -85,12 +85,19 @@ class PlaylistDetailScreen extends ConsumerWidget {
                   icon: const Icon(Icons.remove_circle_outline_rounded),
                   color: AppColors.onSurfaceMuted,
                   onPressed: () async {
-                    await ref
-                        .read(playlistsDaoProvider)
-                        .removeSong(playlistId: playlistId, songId: song.id);
-                    ref
-                      ..invalidate(playlistSongsProvider(playlistId))
-                      ..invalidate(playlistsProvider);
+                    final playlistsDao = ref.read(playlistsDaoProvider);
+                    final audioController =
+                        ref.read(audioPlayerControllerProvider);
+                    await playlistsDao.removeSong(
+                      playlistId: playlistId,
+                      songId: song.id,
+                    );
+                    final remaining =
+                        await playlistsDao.playlistsContaining(song.id);
+                    audioController.updateSongFlags(
+                      song.id,
+                      isInPlaylist: remaining.isNotEmpty,
+                    );
                   },
                 ),
               );
@@ -106,6 +113,7 @@ class PlaylistDetailScreen extends ConsumerWidget {
     WidgetRef ref,
     Playlist playlist,
   ) async {
+    final playlistsDao = ref.read(playlistsDaoProvider);
     final controller = TextEditingController(text: playlist.name);
     final result = await showDialog<String>(
       context: context,
@@ -130,8 +138,7 @@ class PlaylistDetailScreen extends ConsumerWidget {
       ),
     );
     if (result == null || result.isEmpty) return;
-    await ref.read(playlistsDaoProvider).rename(playlist.id, result);
-    ref.invalidate(playlistsProvider);
+    await playlistsDao.rename(playlist.id, result);
   }
 
   Future<void> _deletePlaylist(
@@ -139,6 +146,8 @@ class PlaylistDetailScreen extends ConsumerWidget {
     WidgetRef ref,
     Playlist playlist,
   ) async {
+    final playlistsDao = ref.read(playlistsDaoProvider);
+    final audioController = ref.read(audioPlayerControllerProvider);
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -159,8 +168,12 @@ class PlaylistDetailScreen extends ConsumerWidget {
       ),
     );
     if (ok != true) return;
-    await ref.read(playlistsDaoProvider).delete(playlist.id);
-    ref.invalidate(playlistsProvider);
+    await playlistsDao.delete(playlist.id);
+    final cur = audioController.currentSong;
+    if (cur != null) {
+      final remaining = await playlistsDao.playlistsContaining(cur.id);
+      audioController.updateSongFlags(cur.id, isInPlaylist: remaining.isNotEmpty);
+    }
     if (!context.mounted) return;
     context.pop();
   }

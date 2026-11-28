@@ -9,7 +9,7 @@
 
     <application
         android:label="Kasett"
-        android:name="${applicationName}"
+        android:name=".KasettApplication"
         android:icon="@mipmap/ic_launcher">
         <!-- Declares the app as an Android Auto media app. The descriptor in
              res/xml/automotive_app_desc.xml lists <uses name="media"/> which

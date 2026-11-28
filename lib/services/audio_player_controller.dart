@@ -121,7 +121,15 @@ class AudioPlayerController extends ChangeNotifier {
   /// stops at the end of a playlist or mix.
   static const int _autoExtendThreshold = 2;
 
-  bool _extending = false;
+  int _queueGen = 0;
+  int get queueGeneration => _queueGen;
+
+  int _seekSeq = 0;
+  int get seekSeq => _seekSeq;
+
+  int? _extendingGen;
+  int? _completedSeq;
+  bool _disposed = false;
   bool _ytDlpRecovering = false;
   DateTime? _lastRecoveryAt;
   String? _autoRetriedSongId;
@@ -177,6 +185,11 @@ class AudioPlayerController extends ChangeNotifier {
   }
 
   Future<void> _onTrackCompleted() async {
+    if (_disposed) return;
+    final seq = _playSeq;
+    final gen = _queueGen;
+    if (_completedSeq == seq) return;
+    _completedSeq = seq;
     if (_snapshot.hasNext) {
       await next();
       return;
@@ -187,6 +200,7 @@ class AudioPlayerController extends ChangeNotifier {
     // songs only live in the in-memory queue, so user playlists are never
     // modified on disk.
     final added = await _extendQueue();
+    if (_disposed || gen != _queueGen || seq != _playSeq) return;
     if (added && _snapshot.hasNext) {
       await next();
     } else {
@@ -198,29 +212,39 @@ class AudioPlayerController extends ChangeNotifier {
   bool get isRecoveringYtDlp => _ytDlpRecovering;
 
   /// Appends a fresh chunk of recommendations to the end of the current queue.
-  /// Returns true if anything new was added. Safe to call repeatedly; a single
-  /// fetch runs at a time and already-queued ids are filtered out.
+  /// Returns true if anything new was added. Safe to call repeatedly; at most
+  /// one fetch per queue generation runs at a time, stale results from an older
+  /// queue are discarded, and already-queued ids are filtered out.
   Future<bool> _extendQueue() async {
     final fetch = _relatedFetcher;
-    if (fetch == null || _extending) return false;
-    final queue = _snapshot.queue;
-    if (queue.isEmpty) return false;
-    _extending = true;
+    final gen = _queueGen;
+    if (fetch == null || _extendingGen == gen) return false;
+    final initialQueue = _snapshot.queue;
+    if (initialQueue.isEmpty) return false;
+    _extendingGen = gen;
     try {
       // Seed from the last queued track so the recommendations continue the
       // current vibe rather than looping back to the original seed.
-      final seed = queue.last;
+      final seed = initialQueue.last;
       final recs = await fetch(seed.id);
-      final existing = queue.map((s) => s.id).toSet();
+      if (gen != _queueGen) {
+        appLogger.i(
+          'queue auto-extend discarded: queue changed while fetching for ${seed.id}',
+        );
+        return false;
+      }
+      final currentQueue = _snapshot.queue;
+      if (currentQueue.isEmpty) return false;
+      final existing = currentQueue.map((s) => s.id).toSet();
       final fresh =
           recs.where((s) => !existing.contains(s.id)).toList(growable: false);
       if (fresh.isEmpty) {
         appLogger.i('queue auto-extend: no fresh recommendations for ${seed.id}');
         return false;
       }
-      final newQueue = List<Song>.unmodifiable([...queue, ...fresh]);
+      final newQueue = List<Song>.unmodifiable([...currentQueue, ...fresh]);
       appLogger.i('queue auto-extend: +${fresh.length} '
-          '(${queue.length} → ${newQueue.length})');
+          '(${currentQueue.length} → ${newQueue.length})');
       _update(_snapshot.copyWith(queue: newQueue));
       _prefetch.prefetchFromQueue(newQueue, _snapshot.queueIndex);
       return true;
@@ -228,27 +252,87 @@ class AudioPlayerController extends ChangeNotifier {
       appLogger.w('queue auto-extend failed', error: e, stackTrace: st);
       return false;
     } finally {
-      _extending = false;
+      if (_extendingGen == gen) {
+        _extendingGen = null;
+      }
     }
   }
 
   /// Fires a background queue extension when the current track is within
   /// [_autoExtendThreshold] of the end, so the next chunk is ready before the
   /// user reaches it.
-  void _maybeAutoExtend() {
+  void _maybeAutoExtend({bool allowSingleSong = true}) {
     if (_relatedFetcher == null) return;
-    // Single-song queues are handled by the search-screen mix flow (and by the
-    // end-of-track extension); skip here to avoid double-fetching.
-    if (_snapshot.queue.length < 2 || _snapshot.queueIndex < 0) return;
+    if (_snapshot.queue.isEmpty || _snapshot.queueIndex < 0) return;
+    if (_snapshot.queue.length == 1 && !allowSingleSong) return;
     if (_snapshot.queueIndex >=
         _snapshot.queue.length - 1 - _autoExtendThreshold) {
       unawaited(_extendQueue());
     }
   }
 
+  void _notify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
   void _update(PlaybackSnapshot s) {
+    if (_disposed) return;
     _snapshot = s;
     notifyListeners();
+  }
+
+  /// Updates the in-memory [Song.isLiked] and/or [Song.isInPlaylist] flags for
+  /// [songId] in the current track and queue without interrupting playback.
+  void updateSongFlags(
+    String songId, {
+    bool? isLiked,
+    bool? isInPlaylist,
+  }) {
+    if (isLiked == null && isInPlaylist == null) return;
+    var changed = false;
+
+    Song? updatedCurrent = _snapshot.current;
+    if (updatedCurrent != null && updatedCurrent.id == songId) {
+      final nextLiked = isLiked ?? updatedCurrent.isLiked;
+      final nextInPlaylist = isInPlaylist ?? updatedCurrent.isInPlaylist;
+      if (nextLiked != updatedCurrent.isLiked ||
+          nextInPlaylist != updatedCurrent.isInPlaylist) {
+        updatedCurrent = updatedCurrent.copyWith(
+          isLiked: nextLiked,
+          isInPlaylist: nextInPlaylist,
+        );
+        changed = true;
+      }
+    }
+
+    List<Song> updatedQueue = _snapshot.queue;
+    var queueChanged = false;
+    for (var i = 0; i < _snapshot.queue.length; i++) {
+      final item = _snapshot.queue[i];
+      if (item.id == songId) {
+        final nextLiked = isLiked ?? item.isLiked;
+        final nextInPlaylist = isInPlaylist ?? item.isInPlaylist;
+        if (nextLiked != item.isLiked || nextInPlaylist != item.isInPlaylist) {
+          if (!queueChanged) {
+            updatedQueue = List<Song>.from(_snapshot.queue);
+            queueChanged = true;
+          }
+          updatedQueue[i] = item.copyWith(
+            isLiked: nextLiked,
+            isInPlaylist: nextInPlaylist,
+          );
+          changed = true;
+        }
+      }
+    }
+
+    if (!changed) return;
+    _update(_snapshot.copyWith(
+      current: updatedCurrent,
+      queue: queueChanged ? List<Song>.unmodifiable(updatedQueue) : null,
+    ));
   }
 
   /// Plays a single song without touching the queue (e.g. from Home/Library
@@ -269,13 +353,17 @@ class AudioPlayerController extends ChangeNotifier {
 
   /// Plays a full queue starting at [startIndex]. Prefetch of the next
   /// [PrefetchService.windowSize] songs is triggered automatically.
+  /// When [autoSeedMix] is true (default), single-song queues also trigger
+  /// background Mix seeding via [_relatedFetcher].
   Future<void> playQueue(
     List<Song> queue, {
     required int startIndex,
+    bool autoSeedMix = true,
   }) async {
     if (queue.isEmpty) return;
     final safeIndex = startIndex.clamp(0, queue.length - 1);
     final song = queue[safeIndex];
+    final gen = ++_queueGen;
     _prefetch.cancelAll();
     _update(PlaybackSnapshot(
       state: CrPlaybackState.loading,
@@ -283,9 +371,15 @@ class AudioPlayerController extends ChangeNotifier {
       queue: List.unmodifiable(queue),
       queueIndex: safeIndex,
     ));
-    await _playInternal(song);
+    final started = await _playInternal(song);
+    if (!started ||
+        _disposed ||
+        gen != _queueGen ||
+        _snapshot.queueIndex != safeIndex) {
+      return;
+    }
     _prefetch.prefetchFromQueue(_snapshot.queue, safeIndex);
-    _maybeAutoExtend();
+    _maybeAutoExtend(allowSingleSong: autoSeedMix);
   }
 
   /// Replaces everything that would play AFTER the current song with the
@@ -294,6 +388,7 @@ class AudioPlayerController extends ChangeNotifier {
   /// recommendations have been fetched in the background.
   void replaceUpcoming(List<Song> upcoming) {
     if (upcoming.isEmpty) return;
+    _queueGen++;
     final current = _snapshot.current;
     if (current == null || _snapshot.queueIndex < 0) {
       // Nothing playing: just make the upcoming list the full queue.
@@ -320,6 +415,7 @@ class AudioPlayerController extends ChangeNotifier {
 
   Future<void> next() async {
     if (!_snapshot.hasNext) return;
+    final gen = _queueGen;
     final newIndex = _snapshot.queueIndex + 1;
     final song = _snapshot.queue[newIndex];
     _update(_snapshot.copyWith(
@@ -329,7 +425,13 @@ class AudioPlayerController extends ChangeNotifier {
       position: Duration.zero,
       clearError: true,
     ));
-    await _playInternal(song);
+    final started = await _playInternal(song);
+    if (!started ||
+        _disposed ||
+        gen != _queueGen ||
+        _snapshot.queueIndex != newIndex) {
+      return;
+    }
     _prefetch.prefetchFromQueue(_snapshot.queue, newIndex);
     _maybeAutoExtend();
   }
@@ -344,6 +446,7 @@ class AudioPlayerController extends ChangeNotifier {
       await seek(Duration.zero);
       return;
     }
+    final gen = _queueGen;
     final newIndex = _snapshot.queueIndex - 1;
     final song = _snapshot.queue[newIndex];
     _update(_snapshot.copyWith(
@@ -353,13 +456,20 @@ class AudioPlayerController extends ChangeNotifier {
       position: Duration.zero,
       clearError: true,
     ));
-    await _playInternal(song);
+    final started = await _playInternal(song);
+    if (!started ||
+        _disposed ||
+        gen != _queueGen ||
+        _snapshot.queueIndex != newIndex) {
+      return;
+    }
     _prefetch.prefetchFromQueue(_snapshot.queue, newIndex);
     _maybeAutoExtend();
   }
 
   Future<void> playFromQueueIndex(int index) async {
     if (index < 0 || index >= _snapshot.queue.length) return;
+    final gen = _queueGen;
     final song = _snapshot.queue[index];
     _update(_snapshot.copyWith(
       state: CrPlaybackState.loading,
@@ -368,15 +478,22 @@ class AudioPlayerController extends ChangeNotifier {
       position: Duration.zero,
       clearError: true,
     ));
-    await _playInternal(song);
+    final started = await _playInternal(song);
+    if (!started ||
+        _disposed ||
+        gen != _queueGen ||
+        _snapshot.queueIndex != index) {
+      return;
+    }
     _prefetch.prefetchFromQueue(_snapshot.queue, index);
     _maybeAutoExtend();
   }
 
-  Future<void> _playInternal(Song song) async {
+  Future<bool> _playInternal(Song song) async {
     final seq = ++_playSeq;
     try {
       final cached = await _dao.getById(song.id);
+      if (seq != _playSeq || _disposed) return false;
       Song resolved = cached ?? song;
       String? filePath = cached?.filePath;
       if (filePath == null || filePath.isEmpty) {
@@ -388,7 +505,7 @@ class AudioPlayerController extends ChangeNotifier {
         final result = await _download.downloadSong(
           song,
           onResolved: (total) {
-            if (seq != _playSeq) return;
+            if (seq != _playSeq || _disposed) return;
             _update(_snapshot.copyWith(
               state: CrPlaybackState.downloading,
               downloadReceivedBytes: 0,
@@ -397,7 +514,7 @@ class AudioPlayerController extends ChangeNotifier {
             ));
           },
           onProgress: (received, total) {
-            if (seq != _playSeq) return;
+            if (seq != _playSeq || _disposed) return;
             final progress =
                 (total != null && total > 0) ? (received / total) : null;
             _update(_snapshot.copyWith(
@@ -408,7 +525,7 @@ class AudioPlayerController extends ChangeNotifier {
             ));
           },
         );
-        if (seq != _playSeq) return;
+        if (seq != _playSeq || _disposed) return false;
         filePath = result.filePath;
         resolved = (await _dao.getById(song.id)) ??
             song.copyWith(
@@ -418,7 +535,7 @@ class AudioPlayerController extends ChangeNotifier {
             );
       }
 
-      if (seq != _playSeq) return;
+      if (seq != _playSeq || _disposed) return false;
 
       final mediaItem = MediaItem(
         id: resolved.id,
@@ -435,8 +552,9 @@ class AudioPlayerController extends ChangeNotifier {
       await _player.setAudioSource(
         AudioSource.file(filePath, tag: mediaItem),
       );
-      if (seq != _playSeq) return;
+      if (seq != _playSeq || _disposed) return false;
       await _dao.setLastPlayedNow(resolved.id);
+      if (seq != _playSeq || _disposed) return false;
       // Playback succeeded: clear the per-song auto-retry guard so a future
       // failure of this same track can trigger recovery again.
       if (_autoRetriedSongId == song.id) _autoRetriedSongId = null;
@@ -445,10 +563,18 @@ class AudioPlayerController extends ChangeNotifier {
         current: resolved,
         clearDownload: true,
       ));
-      await _player.play();
+      // just_audio's play() future does not complete until playback pauses,
+      // stops, or finishes; fire-and-forget so prefetch and Mix seeding run
+      // immediately while the track is playing.
+      unawaited(
+        _player.play().catchError((Object e, StackTrace st) {
+          appLogger.w('AudioPlayer.play() error', error: e, stackTrace: st);
+        }),
+      );
+      return true;
     } catch (e, st) {
       appLogger.e('play() failed', error: e, stackTrace: st);
-      if (seq != _playSeq) return;
+      if (seq != _playSeq || _disposed) return false;
       _update(_snapshot.copyWith(
         state: CrPlaybackState.error,
         errorMessage: _friendlyPlaybackError(e),
@@ -457,6 +583,7 @@ class AudioPlayerController extends ChangeNotifier {
       // without relaunching the app. Kick off a background restart and, once,
       // auto-retry this same song when it finishes.
       unawaited(_autoRecoverAndRetry(song, seq));
+      return false;
     }
   }
 
@@ -472,7 +599,7 @@ class AudioPlayerController extends ChangeNotifier {
     }
     _ytDlpRecovering = true;
     _lastRecoveryAt = now;
-    notifyListeners();
+    _notify();
     try {
       appLogger.i('auto-recovery: restarting yt-dlp after playback error');
       await ytdlp.restart();
@@ -482,11 +609,12 @@ class AudioPlayerController extends ChangeNotifier {
       return;
     } finally {
       _ytDlpRecovering = false;
-      notifyListeners();
+      _notify();
     }
     // Only auto-retry if the user is still parked on the same failed song and
     // we haven't already auto-retried it once.
-    if (seq == _playSeq &&
+    if (!_disposed &&
+        seq == _playSeq &&
         _snapshot.current?.id == song.id &&
         _snapshot.state == CrPlaybackState.error &&
         _autoRetriedSongId != song.id) {
@@ -500,19 +628,21 @@ class AudioPlayerController extends ChangeNotifier {
   /// current song. Surfaced to the UI as a "Reiniciar yt-dlp" action.
   Future<void> restartYtDlp() async {
     final ytdlp = _ytdlp;
-    if (ytdlp == null || _ytDlpRecovering) return;
+    if (ytdlp == null || _ytDlpRecovering || _disposed) return;
     _ytDlpRecovering = true;
     _lastRecoveryAt = DateTime.now();
-    notifyListeners();
+    _notify();
     try {
       await ytdlp.restart();
     } catch (e, st) {
       appLogger.w('manual yt-dlp restart failed', error: e, stackTrace: st);
     } finally {
       _ytDlpRecovering = false;
-      notifyListeners();
+      _notify();
     }
-    await retryCurrent();
+    if (!_disposed) {
+      await retryCurrent();
+    }
   }
 
   String _friendlyPlaybackError(Object e) {
@@ -543,7 +673,14 @@ class AudioPlayerController extends ChangeNotifier {
   }
 
   Future<void> pause() => _player.pause();
-  Future<void> resume() => _player.play();
+
+  Future<void> resume() async {
+    unawaited(
+      _player.play().catchError((Object e, StackTrace st) {
+        appLogger.w('AudioPlayer.play() error', error: e, stackTrace: st);
+      }),
+    );
+  }
 
   Future<void> togglePlayPause() async {
     if (_snapshot.current == null) return;
@@ -554,9 +691,15 @@ class AudioPlayerController extends ChangeNotifier {
     }
   }
 
-  Future<void> seek(Duration position) => _player.seek(position);
+  Future<void> seek(Duration position) async {
+    _seekSeq++;
+    _update(_snapshot.copyWith(position: position));
+    await _player.seek(position);
+  }
 
   Future<void> stop() async {
+    _playSeq++;
+    _queueGen++;
     _prefetch.cancelAll();
     await _player.stop();
     _update(const PlaybackSnapshot(state: CrPlaybackState.idle));
@@ -565,7 +708,7 @@ class AudioPlayerController extends ChangeNotifier {
   Future<void> setSpeed(double speed) async {
     _speed = speed.clamp(0.25, 3.0);
     await _player.setSpeed(_speed);
-    notifyListeners();
+    _notify();
   }
 
   void startSleepTimer(Duration duration) {
@@ -575,16 +718,16 @@ class AudioPlayerController extends ChangeNotifier {
       _sleepEndsAt = null;
       _sleepTimer = null;
       await pause();
-      notifyListeners();
+      _notify();
     });
-    notifyListeners();
+    _notify();
   }
 
   void cancelSleepTimer() {
     _sleepTimer?.cancel();
     _sleepTimer = null;
     _sleepEndsAt = null;
-    notifyListeners();
+    _notify();
   }
 
   void removeFromQueueAt(int index) {
@@ -603,6 +746,7 @@ class AudioPlayerController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _sleepTimer?.cancel();
     _prefetch.cancelAll();
     _positionSub?.cancel();

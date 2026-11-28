@@ -103,19 +103,25 @@ class _AddToPlaylistSheet extends ConsumerWidget {
                         title: Text(p.name),
                         subtitle: Text('${p.songCount} canciones'),
                         onChanged: (v) async {
+                          final controller =
+                              ref.read(audioPlayerControllerProvider);
                           if (v == true) {
                             await dao.addSong(
                                 playlistId: p.id, song: song);
+                            controller.updateSongFlags(
+                              song.id,
+                              isInPlaylist: true,
+                            );
                           } else {
                             await dao.removeSong(
                                 playlistId: p.id, songId: song.id);
+                            final remaining =
+                                await dao.playlistsContaining(song.id);
+                            controller.updateSongFlags(
+                              song.id,
+                              isInPlaylist: remaining.isNotEmpty,
+                            );
                           }
-                          ref
-                            ..invalidate(playlistsProvider)
-                            ..invalidate(
-                                playlistsForSongProvider(song.id))
-                            ..invalidate(
-                                playlistSongsProvider(p.id));
                         },
                       );
                     },
@@ -130,6 +136,8 @@ class _AddToPlaylistSheet extends ConsumerWidget {
   }
 
   Future<void> _createAndAdd(BuildContext context, WidgetRef ref) async {
+    final dao = ref.read(playlistsDaoProvider);
+    final audioController = ref.read(audioPlayerControllerProvider);
     final controller = TextEditingController();
     final name = await showDialog<String>(
       context: context,
@@ -154,11 +162,8 @@ class _AddToPlaylistSheet extends ConsumerWidget {
       ),
     );
     if (name == null || name.isEmpty) return;
-    final dao = ref.read(playlistsDaoProvider);
     final created = await dao.create(name);
     await dao.addSong(playlistId: created.id, song: song);
-    ref
-      ..invalidate(playlistsProvider)
-      ..invalidate(playlistsForSongProvider(song.id));
+    audioController.updateSongFlags(song.id, isInPlaylist: true);
   }
 }

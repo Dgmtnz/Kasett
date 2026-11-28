@@ -27,6 +27,9 @@ class SongArtwork extends StatelessWidget {
               width: size,
               height: size,
               fit: BoxFit.cover,
+              fadeInDuration: Duration.zero,
+              placeholderFadeInDuration: Duration.zero,
+              useOldImageOnUrlChange: true,
               placeholder: (_, _) => _placeholder(),
               errorWidget: (_, _, _) => _placeholder(),
             ),
@@ -41,7 +44,7 @@ class SongArtwork extends StatelessWidget {
       child: Icon(
         Icons.music_note_rounded,
         color: AppColors.onSurfaceFaint,
-        size: size * 0.5,
+        size: size.isFinite ? size * 0.5 : 48,
       ),
     );
   }

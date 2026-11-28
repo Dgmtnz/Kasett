@@ -10,6 +10,7 @@ import '../../core/utils/formatters.dart';
 import '../../core/widgets/empty_state_view.dart';
 import '../../core/widgets/loading_tips_view.dart';
 import '../../core/widgets/song_tile.dart';
+import '../../data/database/cached_songs_dao.dart';
 import '../../data/models/playlist.dart';
 import '../../data/models/song.dart';
 import '../../providers/app_providers.dart';
@@ -21,11 +22,27 @@ final _libraryTabProvider =
     StateProvider<_LibraryTab>((ref) => _LibraryTab.likes);
 
 final libraryLikedQueryProvider = FutureProvider<List<Song>>((ref) {
-  return ref.watch(cachedSongsDaoProvider).getLiked();
+  final dao = ref.watch(cachedSongsDaoProvider);
+  final sub = dao.changes.listen((kind) {
+    if (kind == SongChangeKind.liked ||
+        kind == SongChangeKind.download ||
+        kind == SongChangeKind.other) {
+      ref.invalidateSelf();
+    }
+  });
+  ref.onDispose(sub.cancel);
+  return dao.getLiked();
 });
 
 final libraryDownloadedQueryProvider = FutureProvider<List<Song>>((ref) {
-  return ref.watch(cachedSongsDaoProvider).getDownloaded();
+  final dao = ref.watch(cachedSongsDaoProvider);
+  final sub = dao.changes.listen((kind) {
+    if (kind == SongChangeKind.download || kind == SongChangeKind.other) {
+      ref.invalidateSelf();
+    }
+  });
+  ref.onDispose(sub.cancel);
+  return dao.getDownloaded();
 });
 
 class LibraryScreen extends ConsumerWidget {
@@ -119,6 +136,7 @@ class LibraryScreen extends ConsumerWidget {
   }
 
   Future<void> _createPlaylist(BuildContext context, WidgetRef ref) async {
+    final playlistsDao = ref.read(playlistsDaoProvider);
     final controller = TextEditingController();
     final name = await showDialog<String>(
       context: context,
@@ -143,8 +161,7 @@ class LibraryScreen extends ConsumerWidget {
       ),
     );
     if (name == null || name.isEmpty) return;
-    await ref.read(playlistsDaoProvider).create(name);
-    ref.invalidate(playlistsProvider);
+    await playlistsDao.create(name);
   }
 }
 

@@ -1,14 +1,36 @@
+import 'dart:async';
+
 import 'package:sqflite/sqflite.dart';
 
 import '../models/playlist.dart';
 import '../models/song.dart';
 import 'app_database.dart';
 
+class PlaylistChangeEvent {
+  const PlaylistChangeEvent({this.playlistId, this.songId});
+
+  final int? playlistId;
+  final String? songId;
+}
+
 class PlaylistsDao {
   PlaylistsDao(this._database);
 
   final AppDatabase _database;
   Database get _db => _database.db;
+
+  final StreamController<PlaylistChangeEvent> _changes =
+      StreamController<PlaylistChangeEvent>.broadcast();
+
+  /// Broadcasts playlist mutations so UI providers and media browser clients
+  /// stay in sync across phone UI and Android Auto.
+  Stream<PlaylistChangeEvent> get changes => _changes.stream;
+
+  void _emit({int? playlistId, String? songId}) {
+    if (!_changes.isClosed) {
+      _changes.add(PlaylistChangeEvent(playlistId: playlistId, songId: songId));
+    }
+  }
 
   Future<List<Playlist>> getAll() async {
     final rows = await _db.rawQuery('''
@@ -27,6 +49,7 @@ class PlaylistsDao {
       'name': name,
       'created_at': createdAt,
     });
+    _emit(playlistId: id);
     return Playlist(
       id: id,
       name: name,
@@ -41,6 +64,7 @@ class PlaylistsDao {
       where: 'id = ?',
       whereArgs: [playlistId],
     );
+    _emit(playlistId: playlistId);
   }
 
   Future<void> delete(int playlistId) async {
@@ -72,6 +96,7 @@ class PlaylistsDao {
         );
       }
     });
+    _emit(playlistId: playlistId);
   }
 
   Future<List<Song>> getSongs(int playlistId) async {
@@ -128,6 +153,7 @@ class PlaylistsDao {
         whereArgs: [song.id],
       );
     });
+    _emit(playlistId: playlistId, songId: song.id);
   }
 
   Future<void> removeSong({
@@ -151,6 +177,7 @@ class PlaylistsDao {
         whereArgs: [songId],
       );
     });
+    _emit(playlistId: playlistId, songId: songId);
   }
 
   Future<List<int>> playlistsContaining(String songId) async {

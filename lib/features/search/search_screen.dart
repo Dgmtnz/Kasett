@@ -190,7 +190,11 @@ class _SearchBody extends ConsumerWidget {
               'SearchScreen.onTap seedId=${song.id} "${song.title}" '
               '(index=$index of ${state.results.length})',
             );
-            await controller.playQueue([song], startIndex: 0);
+            await controller.playQueue(
+              [song],
+              startIndex: 0,
+              autoSeedMix: false,
+            );
             if (!context.mounted) return;
             openPlayer(context);
             // Fallback pool used if the Mix is unavailable: the rest of the

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:audio_service/audio_service.dart';
@@ -34,6 +35,7 @@ class PlaybackSnapshot {
     this.errorMessage,
     this.queue = const [],
     this.queueIndex = -1,
+    this.shuffleEnabled = false,
   });
 
   final CrPlaybackState state;
@@ -48,6 +50,7 @@ class PlaybackSnapshot {
   final String? errorMessage;
   final List<Song> queue;
   final int queueIndex;
+  final bool shuffleEnabled;
 
   bool get hasNext => queueIndex >= 0 && queueIndex < queue.length - 1;
   bool get hasPrevious => queueIndex > 0;
@@ -63,6 +66,7 @@ class PlaybackSnapshot {
     String? errorMessage,
     List<Song>? queue,
     int? queueIndex,
+    bool? shuffleEnabled,
     bool clearCurrent = false,
     bool clearError = false,
     bool clearDownload = false,
@@ -83,6 +87,7 @@ class PlaybackSnapshot {
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
       queue: queue ?? this.queue,
       queueIndex: queueIndex ?? this.queueIndex,
+      shuffleEnabled: shuffleEnabled ?? this.shuffleEnabled,
     );
   }
 }
@@ -100,12 +105,21 @@ class AudioPlayerController extends ChangeNotifier {
     AudioPlayer? player,
     YtDlpService? ytDlpService,
     RelatedFetcher? relatedFetcher,
+    bool initialShuffleEnabled = false,
+    Future<void> Function(bool enabled)? onShuffleChanged,
+    Random? random,
   })  : _download = downloadService,
         _dao = dao,
         _prefetch = prefetchService,
         _ytdlp = ytDlpService,
         _relatedFetcher = relatedFetcher,
-        _player = player ?? AudioPlayer() {
+        _onShuffleChanged = onShuffleChanged,
+        _random = random ?? Random(),
+        _player = player ?? AudioPlayer(),
+        _snapshot = PlaybackSnapshot(
+          state: CrPlaybackState.idle,
+          shuffleEnabled: initialShuffleEnabled,
+        ) {
     _subscribePlayer();
   }
 
@@ -115,6 +129,8 @@ class AudioPlayerController extends ChangeNotifier {
   final PrefetchService _prefetch;
   final YtDlpService? _ytdlp;
   final RelatedFetcher? _relatedFetcher;
+  final Future<void> Function(bool enabled)? _onShuffleChanged;
+  final Random _random;
 
   /// When a song reaches this many positions from the end of the queue we
   /// start fetching more recommendations in the background so playback never
@@ -134,11 +150,15 @@ class AudioPlayerController extends ChangeNotifier {
   DateTime? _lastRecoveryAt;
   String? _autoRetriedSongId;
 
-  PlaybackSnapshot _snapshot = const PlaybackSnapshot(state: CrPlaybackState.idle);
+  List<Song> _originalQueue = const [];
+  final Set<String> _playedInSession = <String>{};
+
+  PlaybackSnapshot _snapshot;
   PlaybackSnapshot get snapshot => _snapshot;
 
   Song? get currentSong => _snapshot.current;
   bool get isPlaying => _snapshot.state == CrPlaybackState.playing;
+  bool get shuffleEnabled => _snapshot.shuffleEnabled;
 
   StreamSubscription<Duration>? _positionSub;
   StreamSubscription<Duration?>? _durationSub;
@@ -235,13 +255,22 @@ class AudioPlayerController extends ChangeNotifier {
       }
       final currentQueue = _snapshot.queue;
       if (currentQueue.isEmpty) return false;
-      final existing = currentQueue.map((s) => s.id).toSet();
-      final fresh =
-          recs.where((s) => !existing.contains(s.id)).toList(growable: false);
+      final existing = <String>{
+        ...currentQueue.map((s) => s.id),
+        ..._originalQueue.map((s) => s.id),
+        ..._playedInSession,
+      };
+      final fresh = <Song>[];
+      for (final s in recs) {
+        if (existing.add(s.id)) {
+          fresh.add(s);
+        }
+      }
       if (fresh.isEmpty) {
         appLogger.i('queue auto-extend: no fresh recommendations for ${seed.id}');
         return false;
       }
+      _originalQueue = List<Song>.unmodifiable([..._originalQueue, ...fresh]);
       final newQueue = List<Song>.unmodifiable([...currentQueue, ...fresh]);
       appLogger.i('queue auto-extend: +${fresh.length} '
           '(${currentQueue.length} → ${newQueue.length})');
@@ -328,11 +357,53 @@ class AudioPlayerController extends ChangeNotifier {
       }
     }
 
+    if (_originalQueue.isNotEmpty) {
+      List<Song>? updatedOriginal;
+      for (var i = 0; i < _originalQueue.length; i++) {
+        final item = _originalQueue[i];
+        if (item.id == songId) {
+          final nextLiked = isLiked ?? item.isLiked;
+          final nextInPlaylist = isInPlaylist ?? item.isInPlaylist;
+          if (nextLiked != item.isLiked ||
+              nextInPlaylist != item.isInPlaylist) {
+            updatedOriginal ??= List<Song>.from(_originalQueue);
+            updatedOriginal[i] = item.copyWith(
+              isLiked: nextLiked,
+              isInPlaylist: nextInPlaylist,
+            );
+          }
+        }
+      }
+      if (updatedOriginal != null) {
+        _originalQueue = List<Song>.unmodifiable(updatedOriginal);
+      }
+    }
+
     if (!changed) return;
     _update(_snapshot.copyWith(
       current: updatedCurrent,
       queue: queueChanged ? List<Song>.unmodifiable(updatedQueue) : null,
     ));
+  }
+
+  List<Song> _dedupeById(List<Song> songs) {
+    final seen = <String>{};
+    final out = <Song>[];
+    for (final s in songs) {
+      if (seen.add(s.id)) out.add(s);
+    }
+    return out;
+  }
+
+  List<Song> _fisherYatesShuffle(List<Song> items) {
+    final list = List<Song>.from(items);
+    for (var i = list.length - 1; i > 0; i--) {
+      final j = _random.nextInt(i + 1);
+      final tmp = list[i];
+      list[i] = list[j];
+      list[j] = tmp;
+    }
+    return list;
   }
 
   /// Plays a single song without touching the queue (e.g. from Home/Library
@@ -359,27 +430,177 @@ class AudioPlayerController extends ChangeNotifier {
     List<Song> queue, {
     required int startIndex,
     bool autoSeedMix = true,
+    bool? shuffle,
   }) async {
     if (queue.isEmpty) return;
-    final safeIndex = startIndex.clamp(0, queue.length - 1);
-    final song = queue[safeIndex];
+    final clampedStart = startIndex.clamp(0, queue.length - 1);
+    final selectedId = queue[clampedStart].id;
+    final deduped = _dedupeById(queue);
+    final foundIdx = deduped.indexWhere((s) => s.id == selectedId);
+    final tappedIndex = foundIdx >= 0 ? foundIdx : 0;
+
+    final effectiveShuffle = shuffle ?? _snapshot.shuffleEnabled;
+    if (shuffle != null && shuffle != _snapshot.shuffleEnabled) {
+      unawaited(_onShuffleChanged?.call(effectiveShuffle));
+    }
+
+    _originalQueue = List<Song>.unmodifiable(deduped);
+    _playedInSession.clear();
+
+    final List<Song> activeQueue;
+    final int activeIndex;
+    if (effectiveShuffle && deduped.length > 1) {
+      final tapped = deduped[tappedIndex];
+      final rest = <Song>[
+        for (var i = 0; i < deduped.length; i++)
+          if (i != tappedIndex) deduped[i],
+      ];
+      activeQueue = List<Song>.unmodifiable(
+        <Song>[tapped, ..._fisherYatesShuffle(rest)],
+      );
+      activeIndex = 0;
+    } else {
+      activeQueue = _originalQueue;
+      activeIndex = tappedIndex;
+    }
+
+    final song = activeQueue[activeIndex];
+    _playedInSession.add(song.id);
     final gen = ++_queueGen;
     _prefetch.cancelAll();
     _update(PlaybackSnapshot(
       state: CrPlaybackState.loading,
       current: song,
-      queue: List.unmodifiable(queue),
-      queueIndex: safeIndex,
+      queue: activeQueue,
+      queueIndex: activeIndex,
+      shuffleEnabled: effectiveShuffle,
     ));
     final started = await _playInternal(song);
     if (!started ||
         _disposed ||
         gen != _queueGen ||
-        _snapshot.queueIndex != safeIndex) {
+        _snapshot.current?.id != song.id) {
       return;
     }
-    _prefetch.prefetchFromQueue(_snapshot.queue, safeIndex);
+    _prefetch.prefetchFromQueue(_snapshot.queue, _snapshot.queueIndex);
     _maybeAutoExtend(allowSingleSong: autoSeedMix);
+  }
+
+  /// Shuffles all unique songs in [queue] with Fisher-Yates (zero repeats),
+  /// enables shuffle mode, and starts playback from the first shuffled track.
+  Future<void> playShuffled(
+    List<Song> queue, {
+    bool autoSeedMix = true,
+  }) async {
+    final deduped = _dedupeById(queue);
+    if (deduped.isEmpty) return;
+
+    if (!_snapshot.shuffleEnabled) {
+      unawaited(_onShuffleChanged?.call(true));
+    }
+
+    _originalQueue = List<Song>.unmodifiable(deduped);
+    _playedInSession.clear();
+
+    final shuffled = List<Song>.unmodifiable(_fisherYatesShuffle(deduped));
+    final song = shuffled.first;
+    _playedInSession.add(song.id);
+    final gen = ++_queueGen;
+    _prefetch.cancelAll();
+    _update(PlaybackSnapshot(
+      state: CrPlaybackState.loading,
+      current: song,
+      queue: shuffled,
+      queueIndex: 0,
+      shuffleEnabled: true,
+    ));
+    final started = await _playInternal(song);
+    if (!started ||
+        _disposed ||
+        gen != _queueGen ||
+        _snapshot.current?.id != song.id) {
+      return;
+    }
+    _prefetch.prefetchFromQueue(_snapshot.queue, _snapshot.queueIndex);
+    _maybeAutoExtend(allowSingleSong: autoSeedMix);
+  }
+
+  void toggleShuffle() => setShuffleEnabled(!_snapshot.shuffleEnabled);
+
+  /// Enables or disables shuffle mode without interrupting the active track.
+  /// Turning shuffle ON preserves already-played history before the current
+  /// track and shuffles only the unplayed tracks. Turning shuffle OFF restores
+  /// the canonical [_originalQueue] order keeping the current track active.
+  void setShuffleEnabled(bool enabled) {
+    if (enabled == _snapshot.shuffleEnabled) return;
+    unawaited(_onShuffleChanged?.call(enabled));
+
+    final current = _snapshot.current;
+    final currentQueue = _snapshot.queue;
+    if (current == null || currentQueue.isEmpty || _snapshot.queueIndex < 0) {
+      _update(_snapshot.copyWith(shuffleEnabled: enabled));
+      return;
+    }
+
+    if (enabled) {
+      final safeIdx = _snapshot.queueIndex.clamp(0, currentQueue.length - 1);
+      final source = _originalQueue.isNotEmpty ? _originalQueue : currentQueue;
+      final seenHistory = <String>{};
+      final playedHistory = <Song>[];
+      for (var i = 0; i < safeIdx; i++) {
+        final s = currentQueue[i];
+        if (s.id != current.id &&
+            _playedInSession.contains(s.id) &&
+            seenHistory.add(s.id)) {
+          playedHistory.add(s);
+        }
+      }
+      // Keep any remaining tracks already heard in this session before
+      // [current] so ON -> OFF -> navigate -> ON never repeats played tracks.
+      for (final s in source) {
+        if (s.id != current.id &&
+            _playedInSession.contains(s.id) &&
+            seenHistory.add(s.id)) {
+          playedHistory.add(s);
+        }
+      }
+      final excluded = <String>{...seenHistory, current.id};
+      final remaining = <Song>[];
+      final seenRemaining = <String>{};
+      for (final s in source) {
+        if (!excluded.contains(s.id) && seenRemaining.add(s.id)) {
+          remaining.add(s);
+        }
+      }
+      final shuffledRemaining = _fisherYatesShuffle(remaining);
+      final newQueue = List<Song>.unmodifiable(<Song>[
+        ...playedHistory,
+        current,
+        ...shuffledRemaining,
+      ]);
+      final newIndex = playedHistory.length;
+      _update(_snapshot.copyWith(
+        queue: newQueue,
+        queueIndex: newIndex,
+        shuffleEnabled: true,
+      ));
+      _prefetch.cancelAll();
+      _prefetch.prefetchFromQueue(newQueue, newIndex);
+      _maybeAutoExtend(allowSingleSong: false);
+    } else {
+      final restored =
+          _originalQueue.isNotEmpty ? _originalQueue : currentQueue;
+      final foundIdx = restored.indexWhere((s) => s.id == current.id);
+      final newIndex = foundIdx >= 0 ? foundIdx : 0;
+      _update(_snapshot.copyWith(
+        queue: restored,
+        queueIndex: newIndex,
+        shuffleEnabled: false,
+      ));
+      _prefetch.cancelAll();
+      _prefetch.prefetchFromQueue(restored, newIndex);
+      _maybeAutoExtend(allowSingleSong: false);
+    }
   }
 
   /// Replaces everything that would play AFTER the current song with the
@@ -387,13 +608,19 @@ class AudioPlayerController extends ChangeNotifier {
   /// This is used to splice in a YouTube Mix as the autoplay queue once the
   /// recommendations have been fetched in the background.
   void replaceUpcoming(List<Song> upcoming) {
-    if (upcoming.isEmpty) return;
+    final dedupedUpcoming = _dedupeById(upcoming);
+    if (dedupedUpcoming.isEmpty) return;
     _queueGen++;
     final current = _snapshot.current;
     if (current == null || _snapshot.queueIndex < 0) {
       // Nothing playing: just make the upcoming list the full queue.
+      _originalQueue = List<Song>.unmodifiable(dedupedUpcoming);
+      _playedInSession.clear();
+      final activeQueue = _snapshot.shuffleEnabled && dedupedUpcoming.length > 1
+          ? List<Song>.unmodifiable(_fisherYatesShuffle(dedupedUpcoming))
+          : _originalQueue;
       _update(_snapshot.copyWith(
-        queue: List.unmodifiable(upcoming),
+        queue: activeQueue,
         queueIndex: 0,
       ));
       _prefetch.cancelAll();
@@ -402,11 +629,21 @@ class AudioPlayerController extends ChangeNotifier {
     }
     // Filter any recommendation that is the song we're currently on to avoid
     // the player looping on the same track right after it ends.
-    final filtered =
-        upcoming.where((s) => s.id != current.id).toList(growable: false);
-    final newQueue = <Song>[current, ...filtered];
+    final filtered = dedupedUpcoming
+        .where((s) => s.id != current.id)
+        .toList(growable: false);
+    final canonical = List<Song>.unmodifiable(<Song>[current, ...filtered]);
+    _originalQueue = canonical;
+    _playedInSession
+      ..clear()
+      ..add(current.id);
+    final activeQueue = _snapshot.shuffleEnabled && filtered.length > 1
+        ? List<Song>.unmodifiable(
+            <Song>[current, ..._fisherYatesShuffle(filtered)],
+          )
+        : canonical;
     _update(_snapshot.copyWith(
-      queue: List.unmodifiable(newQueue),
+      queue: activeQueue,
       queueIndex: 0,
     ));
     _prefetch.cancelAll();
@@ -418,6 +655,7 @@ class AudioPlayerController extends ChangeNotifier {
     final gen = _queueGen;
     final newIndex = _snapshot.queueIndex + 1;
     final song = _snapshot.queue[newIndex];
+    _playedInSession.add(song.id);
     _update(_snapshot.copyWith(
       state: CrPlaybackState.loading,
       current: song,
@@ -429,10 +667,10 @@ class AudioPlayerController extends ChangeNotifier {
     if (!started ||
         _disposed ||
         gen != _queueGen ||
-        _snapshot.queueIndex != newIndex) {
+        _snapshot.current?.id != song.id) {
       return;
     }
-    _prefetch.prefetchFromQueue(_snapshot.queue, newIndex);
+    _prefetch.prefetchFromQueue(_snapshot.queue, _snapshot.queueIndex);
     _maybeAutoExtend();
   }
 
@@ -449,6 +687,7 @@ class AudioPlayerController extends ChangeNotifier {
     final gen = _queueGen;
     final newIndex = _snapshot.queueIndex - 1;
     final song = _snapshot.queue[newIndex];
+    _playedInSession.add(song.id);
     _update(_snapshot.copyWith(
       state: CrPlaybackState.loading,
       current: song,
@@ -460,10 +699,10 @@ class AudioPlayerController extends ChangeNotifier {
     if (!started ||
         _disposed ||
         gen != _queueGen ||
-        _snapshot.queueIndex != newIndex) {
+        _snapshot.current?.id != song.id) {
       return;
     }
-    _prefetch.prefetchFromQueue(_snapshot.queue, newIndex);
+    _prefetch.prefetchFromQueue(_snapshot.queue, _snapshot.queueIndex);
     _maybeAutoExtend();
   }
 
@@ -471,6 +710,7 @@ class AudioPlayerController extends ChangeNotifier {
     if (index < 0 || index >= _snapshot.queue.length) return;
     final gen = _queueGen;
     final song = _snapshot.queue[index];
+    _playedInSession.add(song.id);
     _update(_snapshot.copyWith(
       state: CrPlaybackState.loading,
       current: song,
@@ -482,10 +722,10 @@ class AudioPlayerController extends ChangeNotifier {
     if (!started ||
         _disposed ||
         gen != _queueGen ||
-        _snapshot.queueIndex != index) {
+        _snapshot.current?.id != song.id) {
       return;
     }
-    _prefetch.prefetchFromQueue(_snapshot.queue, index);
+    _prefetch.prefetchFromQueue(_snapshot.queue, _snapshot.queueIndex);
     _maybeAutoExtend();
   }
 
@@ -700,9 +940,14 @@ class AudioPlayerController extends ChangeNotifier {
   Future<void> stop() async {
     _playSeq++;
     _queueGen++;
+    _originalQueue = const [];
+    _playedInSession.clear();
     _prefetch.cancelAll();
     await _player.stop();
-    _update(const PlaybackSnapshot(state: CrPlaybackState.idle));
+    _update(PlaybackSnapshot(
+      state: CrPlaybackState.idle,
+      shuffleEnabled: _snapshot.shuffleEnabled,
+    ));
   }
 
   Future<void> setSpeed(double speed) async {
@@ -733,7 +978,13 @@ class AudioPlayerController extends ChangeNotifier {
   void removeFromQueueAt(int index) {
     if (index < 0 || index >= _snapshot.queue.length) return;
     if (index == _snapshot.queueIndex) return; // don't remove current
+    final removedId = _snapshot.queue[index].id;
     final newQueue = List<Song>.from(_snapshot.queue)..removeAt(index);
+    if (_originalQueue.isNotEmpty) {
+      _originalQueue = List<Song>.unmodifiable(
+        _originalQueue.where((s) => s.id != removedId),
+      );
+    }
     final newIndex = index < _snapshot.queueIndex
         ? _snapshot.queueIndex - 1
         : _snapshot.queueIndex;

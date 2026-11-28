@@ -50,6 +50,8 @@ Future<void> main() async {
     prefetchService: prefetchService,
     ytDlpService: ytdlp,
     relatedFetcher: (seedId) => youtubeService.fetchRelated(seedId),
+    initialShuffleEnabled: settings.shuffleEnabled,
+    onShuffleChanged: settings.setShuffleEnabled,
   );
 
   // Register the MediaBrowserService + foreground notification. The handler

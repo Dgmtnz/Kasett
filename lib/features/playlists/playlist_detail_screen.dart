@@ -67,17 +67,70 @@ class PlaylistDetailScreen extends ConsumerWidget {
             );
           }
           return ListView.builder(
-            itemCount: songs.length,
+            itemCount: songs.length + 1,
             itemBuilder: (context, index) {
-              final song = songs[index];
-              return               SongTile(
+              if (index == 0) {
+                return Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                  child: Row(
+                    children: [
+                      if (songs.length > 1) ...[
+                        Expanded(
+                          child: ElevatedButton.icon(
+                            style: ElevatedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 12,
+                              ),
+                            ),
+                            icon: const Icon(Icons.shuffle_rounded, size: 20),
+                            label: const Text('Aleatorio'),
+                            onPressed: () async {
+                              await ref
+                                  .read(audioPlayerControllerProvider)
+                                  .playShuffled(songs);
+                              if (!context.mounted) return;
+                              openPlayer(context);
+                            },
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                      ],
+                      Expanded(
+                        child: ElevatedButton.icon(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: AppColors.surfaceElevated,
+                            foregroundColor: AppColors.onSurface,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 16,
+                              vertical: 12,
+                            ),
+                          ),
+                          icon: const Icon(Icons.play_arrow_rounded, size: 20),
+                          label: const Text('Reproducir'),
+                          onPressed: () async {
+                            await ref
+                                .read(audioPlayerControllerProvider)
+                                .playQueue(songs, startIndex: 0, shuffle: false);
+                            if (!context.mounted) return;
+                            openPlayer(context);
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              }
+              final songIndex = index - 1;
+              final song = songs[songIndex];
+              return SongTile(
                 song: song,
                 isCurrent: current?.id == song.id,
                 showDownloadBadge: true,
                 onTap: () async {
                   await ref
                       .read(audioPlayerControllerProvider)
-                      .playQueue(songs, startIndex: index);
+                      .playQueue(songs, startIndex: songIndex);
                   if (!context.mounted) return;
                   openPlayer(context);
                 },

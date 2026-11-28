@@ -36,10 +36,14 @@ flutter build apk --release --split-per-abi
 - **Auto-Mix activation:** `AudioPlayerController.playQueue(..., autoSeedMix: true)` seeds a YouTube Mix automatically even for single-song queues (e.g., direct `song_<id>`, 1-song playlist, or single-match voice search). `SearchScreen` passes `autoSeedMix: false` because it manages its own Mix fetch with search-results fallback.
 - **Preventing Now Playing background flicker:** `AudioPlayerController` notifies listeners on every ~200ms `positionStream` tick and on download progress updates. Calling `mediaItem.add(...)` repeatedly triggers `audio_service._observeMediaItem` -> `AudioService.setMetadata`, cancelling in-flight artwork loads and forcing Android Auto's Now Playing view to repeatedly reload/crossfade the blurred artwork background.
   - `CrAudioHandler._syncFromController()` deduplicates `mediaItem` (semantic fields + 1s duration tolerance), `queue`, and `playbackState` (publishing only on state/control/media/queueIndex changes, explicit seeks via `controller.seekSeq`, or >1.5s position discontinuities).
-- **Custom actions (Like & Playlists):**
-  - `MediaControl.custom` icons reference white 24dp vector drawables in `android/app/src/main/res/drawable/`: `ic_aa_favorite`, `ic_aa_favorite_border`, `ic_aa_playlist_add`, `ic_aa_playlist_add_check`.
+- **Custom actions (Like, Shuffle & Playlists):**
+  - `MediaControl.custom` icons reference white 24dp vector drawables in `android/app/src/main/res/drawable/`: `ic_aa_favorite`, `ic_aa_favorite_border`, `ic_aa_shuffle`, `ic_aa_shuffle_on`, `ic_aa_playlist_add`, `ic_aa_playlist_add_check`.
   - Keep `androidCompactActionIndices: const [0, 1, 2]` (in `audio_service`, compact indices apply to `nativeActions`, while `MediaControl.custom` maps to `PlaybackStateCompat.CustomAction`).
   - Vary both `androidIcon` and `label` when toggling state so `MediaControl.operator ==` and `AudioService.java` propagate UI updates.
+- **No-repeat Shuffle mode (`AudioPlayerController` & `CrAudioHandler`):**
+  - Persisted via `SettingsService.shuffleEnabled` (`'shuffle_enabled'`).
+  - `AudioPlayerController` maintains deduplicated `_originalQueue` and `_playedInSession` so Fisher-Yates shuffling (`playShuffled`, `playQueue(..., shuffle:)`, live `setShuffleEnabled`/`toggleShuffle`) never repeats already-heard songs (including across `ON -> OFF -> navigate -> ON` transitions) and restores canonical order cleanly when disabled.
+  - Android Auto exposes both `setShuffleMode` + `MediaControl.custom` (`kasett.toggle_shuffle`) on Now Playing and playable `shuffle::<parentId>` (`Reproducir en aleatorio`) entries inside `playlist_<id>`, `cat_liked`, and `cat_downloaded` when `songs.length > 1`.
 - **Cold-start `YtDlpBridge` registration:** When Android Auto launches `AudioService` without opening `MainActivity`, `AudioServicePlugin.getFlutterEngine` creates the engine headlessly. `KasettApplication` pre-warms that shared engine and attaches `YtDlpBridge` once via `YtDlpBridgeRegistry` (shared with `MainActivity.configureFlutterEngine`), so online Mix seeding and downloads of uncached tracks work on Android Auto cold start.
 
 ### Reactive DB Synchronization

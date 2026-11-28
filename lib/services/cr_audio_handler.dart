@@ -72,9 +72,11 @@ class CrAudioHandler extends BaseAudioHandler with SeekHandler {
   static const String _addToPlaylistNewId = 'add_to_playlist_new';
   static const String _ctxPrefix = 'ctx::';
   static const String _ctxSeparator = '::';
+  static const String _shufflePrefix = 'shuffle::';
 
   // Custom actions surfaced on Android Auto / media notifications.
   static const String customActionToggleLike = 'kasett.toggle_like';
+  static const String customActionToggleShuffle = 'kasett.toggle_shuffle';
   static const String customActionTogglePlaylistPrefix =
       'kasett.toggle_playlist_';
   static const String customActionCreateDefaultPlaylist =
@@ -82,6 +84,8 @@ class CrAudioHandler extends BaseAudioHandler with SeekHandler {
 
   static const String _iconFavoriteBorder = 'drawable/ic_aa_favorite_border';
   static const String _iconFavorite = 'drawable/ic_aa_favorite';
+  static const String _iconShuffle = 'drawable/ic_aa_shuffle';
+  static const String _iconShuffleOn = 'drawable/ic_aa_shuffle_on';
   static const String _iconPlaylistAdd = 'drawable/ic_aa_playlist_add';
   static const String _iconPlaylistAddCheck =
       'drawable/ic_aa_playlist_add_check';
@@ -95,6 +99,7 @@ class CrAudioHandler extends BaseAudioHandler with SeekHandler {
     MediaAction.seekBackward,
     MediaAction.skipToQueueItem,
     MediaAction.setRating,
+    MediaAction.setShuffleMode,
   };
 
   // Active browse context so mediaItem.id matches the tapped item in Android
@@ -127,6 +132,7 @@ class CrAudioHandler extends BaseAudioHandler with SeekHandler {
   bool? _lastPlaying;
   double? _lastSpeed;
   int? _lastQueueIndex;
+  AudioServiceShuffleMode? _lastShuffleMode;
   String? _lastErrorMessage;
   String? _lastStateMediaId;
   int _lastSeekSeq = -1;
@@ -137,6 +143,9 @@ class CrAudioHandler extends BaseAudioHandler with SeekHandler {
   /// Encodes the parent browse node into a playable song's mediaId.
   static String contextualMediaId(String parentId, String songId) =>
       '$_ctxPrefix$parentId$_ctxSeparator$_songPrefix$songId';
+
+  /// Encodes a playable "shuffle all" leaf for a browseable container.
+  static String shuffleMediaId(String parentId) => '$_shufflePrefix$parentId';
 
   /// Parses either `'ctx::<parentId>::song_<songId>'` or plain `'song_<songId>'`.
   /// Returns `null` if [mediaId] does not identify a song.
@@ -207,6 +216,24 @@ class CrAudioHandler extends BaseAudioHandler with SeekHandler {
         startIndex: startIndex,
         autoSeedMix: true,
       );
+    } finally {
+      _preservingContextForNextQueue = false;
+    }
+  }
+
+  Future<void> _playShuffledWithContext(
+    List<Song> songs, {
+    String? parentId,
+  }) async {
+    if (parentId != null) {
+      _activeContextParentId = parentId;
+      _activeContextSongIds = songs.map((s) => s.id).toSet();
+      _preservingContextForNextQueue = true;
+    } else {
+      _clearActiveContext();
+    }
+    try {
+      await _controller.playShuffled(songs, autoSeedMix: true);
     } finally {
       _preservingContextForNextQueue = false;
     }
@@ -363,6 +390,9 @@ class CrAudioHandler extends BaseAudioHandler with SeekHandler {
     final isPlaying = snap.state == CrPlaybackState.playing;
     final speed = _controller.speed;
     final queueIndex = snap.queueIndex < 0 ? null : snap.queueIndex;
+    final shuffleMode = snap.shuffleEnabled
+        ? AudioServiceShuffleMode.all
+        : AudioServiceShuffleMode.none;
     final errorMessage =
         snap.state == CrPlaybackState.error ? snap.errorMessage : null;
     final activeMediaId = nextMediaItem?.id;
@@ -393,6 +423,7 @@ class CrAudioHandler extends BaseAudioHandler with SeekHandler {
         isPlaying != _lastPlaying ||
         speed != _lastSpeed ||
         queueIndex != _lastQueueIndex ||
+        shuffleMode != _lastShuffleMode ||
         errorMessage != _lastErrorMessage ||
         activeMediaId != _lastStateMediaId ||
         seekSeq != _lastSeekSeq ||
@@ -411,6 +442,7 @@ class CrAudioHandler extends BaseAudioHandler with SeekHandler {
     _lastPlaying = isPlaying;
     _lastSpeed = speed;
     _lastQueueIndex = queueIndex;
+    _lastShuffleMode = shuffleMode;
     _lastErrorMessage = errorMessage;
     _lastStateMediaId = activeMediaId;
     _lastSeekSeq = seekSeq;
@@ -430,6 +462,7 @@ class CrAudioHandler extends BaseAudioHandler with SeekHandler {
         speed: speed,
         updateTime: now,
         queueIndex: queueIndex,
+        shuffleMode: shuffleMode,
         errorMessage: errorMessage,
       ),
     );
@@ -448,6 +481,14 @@ class CrAudioHandler extends BaseAudioHandler with SeekHandler {
         androidIcon: _currentSongLiked ? _iconFavorite : _iconFavoriteBorder,
         label: _currentSongLiked ? 'Quitar de favoritos' : 'Me gusta',
         name: customActionToggleLike,
+      ),
+    );
+
+    controls.add(
+      MediaControl.custom(
+        androidIcon: snap.shuffleEnabled ? _iconShuffleOn : _iconShuffle,
+        label: snap.shuffleEnabled ? 'Aleatorio: activado' : 'Modo aleatorio',
+        name: customActionToggleShuffle,
       ),
     );
 
@@ -611,6 +652,13 @@ class CrAudioHandler extends BaseAudioHandler with SeekHandler {
   @override
   Future<void> setSpeed(double speed) => _controller.setSpeed(speed);
 
+  @override
+  Future<void> setShuffleMode(AudioServiceShuffleMode shuffleMode) async {
+    _controller.setShuffleEnabled(
+      shuffleMode != AudioServiceShuffleMode.none,
+    );
+  }
+
   // ───────────────────────────── Custom actions ─────────────────────────────
 
   @override
@@ -620,6 +668,10 @@ class CrAudioHandler extends BaseAudioHandler with SeekHandler {
   ]) async {
     if (name == customActionToggleLike) {
       await _setCurrentSongLiked(!_currentSongLiked);
+      return null;
+    }
+    if (name == customActionToggleShuffle) {
+      _controller.toggleShuffle();
       return null;
     }
     if (name == customActionCreateDefaultPlaylist) {
@@ -797,15 +849,19 @@ class CrAudioHandler extends BaseAudioHandler with SeekHandler {
       }
       if (parentMediaId == catLiked) {
         final songs = await _dao.getLiked();
-        return songs
-            .map((s) => _songToMediaItem(s, parentId: catLiked))
-            .toList(growable: false);
+        return _buildSongsChildren(
+          songs,
+          parentId: catLiked,
+          includeShuffle: true,
+        );
       }
       if (parentMediaId == catDownloaded) {
         final songs = await _dao.getDownloaded();
-        return songs
-            .map((s) => _songToMediaItem(s, parentId: catDownloaded))
-            .toList(growable: false);
+        return _buildSongsChildren(
+          songs,
+          parentId: catDownloaded,
+          includeShuffle: true,
+        );
       }
       if (parentMediaId == catPlaylists) {
         final playlists = await _playlists.getAll();
@@ -861,9 +917,11 @@ class CrAudioHandler extends BaseAudioHandler with SeekHandler {
         final id = int.tryParse(raw);
         if (id == null) return <MediaItem>[];
         final songs = await _playlists.getSongs(id);
-        return songs
-            .map((s) => _songToMediaItem(s, parentId: parentMediaId))
-            .toList(growable: false);
+        return _buildSongsChildren(
+          songs,
+          parentId: parentMediaId,
+          includeShuffle: true,
+        );
       }
     } catch (e, st) {
       appLogger.w(
@@ -873,6 +931,23 @@ class CrAudioHandler extends BaseAudioHandler with SeekHandler {
       );
     }
     return <MediaItem>[];
+  }
+
+  List<MediaItem> _buildSongsChildren(
+    List<Song> songs, {
+    required String parentId,
+    bool includeShuffle = false,
+  }) {
+    return <MediaItem>[
+      if (includeShuffle && songs.length > 1)
+        MediaItem(
+          id: shuffleMediaId(parentId),
+          title: 'Reproducir en aleatorio',
+          album: '${songs.length} canciones mezcladas',
+          playable: true,
+        ),
+      ...songs.map((s) => _songToMediaItem(s, parentId: parentId)),
+    ];
   }
 
   List<MediaItem> _rootChildren() => const <MediaItem>[
@@ -928,6 +1003,24 @@ class CrAudioHandler extends BaseAudioHandler with SeekHandler {
       final pid = int.tryParse(mediaId.substring(_addToPlaylistPrefix.length));
       if (pid != null) {
         await _toggleCurrentSongInPlaylist(pid);
+      }
+      return;
+    }
+    if (mediaId.startsWith(_shufflePrefix)) {
+      final parent = mediaId.substring(_shufflePrefix.length);
+      if (parent.isEmpty) return;
+      List<Song>? songs;
+      try {
+        songs = await _loadContextSongs(parent);
+      } catch (e, st) {
+        appLogger.w(
+          'playFromMediaId shuffle lookup failed for $parent',
+          error: e,
+          stackTrace: st,
+        );
+      }
+      if (songs != null && songs.isNotEmpty) {
+        await _playShuffledWithContext(songs, parentId: parent);
       }
       return;
     }
@@ -1035,11 +1128,16 @@ class CrAudioHandler extends BaseAudioHandler with SeekHandler {
     for (final p in [...exactMatches, ...partialMatches]) {
       final songs = await _playlists.getSongs(p.id);
       if (songs.isNotEmpty) {
-        await _playQueueWithContext(
-          songs,
-          startIndex: 0,
-          contextParentId: '$_playlistPrefix${p.id}',
-        );
+        final parentId = '$_playlistPrefix${p.id}';
+        if (_controller.shuffleEnabled) {
+          await _playShuffledWithContext(songs, parentId: parentId);
+        } else {
+          await _playQueueWithContext(
+            songs,
+            startIndex: 0,
+            contextParentId: parentId,
+          );
+        }
         return;
       }
     }

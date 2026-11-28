@@ -13,6 +13,7 @@ class SettingsService {
   static const _kYtDlpLastCheck = 'ytdlp_last_check_ms';
   static const _kUseDynamicColor = 'use_dynamic_color';
   static const _kAccentColor = 'accent_color_argb';
+  static const _kShuffleEnabled = 'shuffle_enabled';
 
   static const int defaultRetentionDays = 7;
   static const int historyLimit = 15;
@@ -103,5 +104,13 @@ class SettingsService {
     // Picking an explicit colour implies the user wants to override the
     // system palette.
     await setUseDynamicColor(false);
+  }
+
+  // ──────────────────────────── Playback ──────────────────────────────────
+
+  bool get shuffleEnabled => _prefs.getBool(_kShuffleEnabled) ?? false;
+
+  Future<void> setShuffleEnabled(bool value) async {
+    await _prefs.setBool(_kShuffleEnabled, value);
   }
 }

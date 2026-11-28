@@ -642,49 +642,99 @@ class _ControlsRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final hasPrev = snap.hasPrevious || snap.position.inSeconds > 3;
     final hasNext = snap.hasNext;
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-      children: [
-        IconButton(
-          iconSize: 32,
-          onPressed: hasPrev ? controller.previous : null,
-          icon: const Icon(Icons.skip_previous_rounded),
-          color: hasPrev ? AppColors.onSurface : AppColors.onSurfaceFaint,
-        ),
-        Container(
-          width: 72,
-          height: 72,
-          decoration: BoxDecoration(
-            color: context.accent,
-            shape: BoxShape.circle,
-          ),
-          child: IconButton(
-            iconSize: 40,
-            onPressed: isLoading ? null : controller.togglePlayPause,
-            icon: isLoading
-                ? SizedBox(
-                    width: 28,
-                    height: 28,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 3,
-                      color: AppTheme.onColorFor(context.accent),
-                    ),
-                  )
-                : Icon(
-                    snap.state == CrPlaybackState.playing
-                        ? Icons.pause_rounded
-                        : Icons.play_arrow_rounded,
-                    color: AppTheme.onColorFor(context.accent),
+    final shuffleOn = snap.shuffleEnabled;
+    final accent = context.accent;
+    final controls = <Widget>[
+      SizedBox(
+        width: 44,
+        height: 48,
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            IconButton(
+              iconSize: 24,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+              tooltip: shuffleOn ? 'Desactivar aleatorio' : 'Modo aleatorio',
+              onPressed: controller.toggleShuffle,
+              icon: Icon(
+                Icons.shuffle_rounded,
+                color: shuffleOn ? accent : AppColors.onSurfaceMuted,
+              ),
+            ),
+            if (shuffleOn)
+              Positioned(
+                bottom: 4,
+                child: Container(
+                  width: 4,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: accent,
+                    shape: BoxShape.circle,
                   ),
-          ),
+                ),
+              ),
+          ],
         ),
-        IconButton(
-          iconSize: 32,
-          onPressed: hasNext ? controller.next : null,
-          icon: const Icon(Icons.skip_next_rounded),
-          color: hasNext ? AppColors.onSurface : AppColors.onSurfaceFaint,
+      ),
+      IconButton(
+        iconSize: 32,
+        onPressed: hasPrev ? controller.previous : null,
+        icon: const Icon(Icons.skip_previous_rounded),
+        color: hasPrev ? AppColors.onSurface : AppColors.onSurfaceFaint,
+      ),
+      Container(
+        width: 72,
+        height: 72,
+        decoration: BoxDecoration(
+          color: accent,
+          shape: BoxShape.circle,
         ),
-      ],
+        child: IconButton(
+          iconSize: 40,
+          onPressed: isLoading ? null : controller.togglePlayPause,
+          icon: isLoading
+              ? SizedBox(
+                  width: 28,
+                  height: 28,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 3,
+                    color: AppTheme.onColorFor(accent),
+                  ),
+                )
+              : Icon(
+                  snap.state == CrPlaybackState.playing
+                      ? Icons.pause_rounded
+                      : Icons.play_arrow_rounded,
+                  color: AppTheme.onColorFor(accent),
+                ),
+        ),
+      ),
+      IconButton(
+        iconSize: 32,
+        onPressed: hasNext ? controller.next : null,
+        icon: const Icon(Icons.skip_next_rounded),
+        color: hasNext ? AppColors.onSurface : AppColors.onSurfaceFaint,
+      ),
+      const SizedBox(width: 44),
+    ];
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth < 256) {
+          return FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: controls,
+            ),
+          );
+        }
+        return Row(
+          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+          children: controls,
+        );
+      },
     );
   }
 }

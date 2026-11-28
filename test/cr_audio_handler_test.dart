@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:audio_service/audio_service.dart';
 import 'package:chincharabincha/data/models/song.dart';
@@ -35,6 +36,11 @@ void main() {
       expect(CrAudioHandler.parseSongMediaId('song_'), isNull);
       expect(CrAudioHandler.parseSongMediaId('ctx::::song_abc'), isNull);
       expect(CrAudioHandler.songIdFromMediaId('playlist_1'), isNull);
+      expect(
+        CrAudioHandler.shuffleMediaId('playlist_7'),
+        'shuffle::playlist_7',
+      );
+      expect(CrAudioHandler.parseSongMediaId('shuffle::playlist_7'), isNull);
     });
   });
 
@@ -54,6 +60,8 @@ void main() {
 
     void createStack({
       DownloadBehavior? onDownload,
+      bool initialShuffleEnabled = false,
+      Random? random,
     }) {
       fakeNow = DateTime(2026, 5, 1, 12, 0, 0);
       mixSeeds = [];
@@ -70,6 +78,8 @@ void main() {
         dao: dao,
         prefetchService: prefetchService,
         player: player,
+        initialShuffleEnabled: initialShuffleEnabled,
+        random: random,
         relatedFetcher: (seedId) async {
           mixSeeds.add(seedId);
           return mixResults;
@@ -123,6 +133,7 @@ void main() {
 
         final children = await handler.getChildren('playlist_${pl.id}');
         expect(children.map((m) => m.id), [
+          'shuffle::playlist_${pl.id}',
           'ctx::playlist_${pl.id}::song_s1',
           'ctx::playlist_${pl.id}::song_s2',
           'ctx::playlist_${pl.id}::song_s3',
@@ -130,7 +141,7 @@ void main() {
         ]);
 
         // Tap the 2nd song without passing any extras (mirrors Android Auto).
-        await handler.playFromMediaId(children[1].id);
+        await handler.playFromMediaId(children[2].id);
         await _flushMicrotasks();
 
         expect(controller.snapshot.current?.id, 's2');
@@ -142,8 +153,8 @@ void main() {
         expect(handler.mediaItem.value?.id, 'ctx::playlist_${pl.id}::song_s2');
 
         // getMediaItem resolves contextual IDs cleanly as well.
-        final item = await handler.getMediaItem(children[2].id);
-        expect(item?.id, children[2].id);
+        final item = await handler.getMediaItem(children[3].id);
+        expect(item?.id, children[3].id);
         expect(item?.title, s3.title);
       },
     );
@@ -172,19 +183,21 @@ void main() {
           ..seed(s2)
           ..seed(s3);
 
-        // Favoritos
+        // Favoritos (prepends shuffle::cat_liked when >1 songs)
         final likedChildren = await handler.getChildren('cat_liked');
-        expect(likedChildren.length, 2);
-        await handler.playFromMediaId(likedChildren[1].id);
+        expect(likedChildren.length, 3);
+        expect(likedChildren.first.id, 'shuffle::cat_liked');
+        await handler.playFromMediaId(likedChildren[2].id);
         await _flushMicrotasks();
         expect(controller.snapshot.current?.id, 's2');
         expect(controller.snapshot.queue.take(2).map((s) => s.id), ['s1', 's2']);
         expect(handler.mediaItem.value?.id, 'ctx::cat_liked::song_s2');
 
-        // Descargadas
+        // Descargadas (prepends shuffle::cat_downloaded when >1 songs)
         final dlChildren = await handler.getChildren('cat_downloaded');
-        expect(dlChildren.length, 3);
-        await handler.playFromMediaId(dlChildren[2].id);
+        expect(dlChildren.length, 4);
+        expect(dlChildren.first.id, 'shuffle::cat_downloaded');
+        await handler.playFromMediaId(dlChildren[3].id);
         await _flushMicrotasks();
         expect(controller.snapshot.current?.id, 's3');
         expect(controller.snapshot.queueIndex, 2);
@@ -659,7 +672,7 @@ void main() {
         await playlistsDao.addSong(playlistId: pl.id, song: s2);
 
         final children = await handler.getChildren('playlist_${pl.id}');
-        await handler.playFromMediaId(children.first.id);
+        await handler.playFromMediaId(children[1].id);
         await _flushMicrotasks();
         expect(
           handler.mediaItem.value?.id,
@@ -703,6 +716,179 @@ void main() {
         expect(
           handler.playbackState.value.updatePosition,
           const Duration(milliseconds: 1000),
+        );
+      },
+    );
+
+    test(
+      'Android Auto shuffle browse entries appear for >1 songs and playFromMediaId plays full zero-repeat shuffled queue',
+      () async {
+        createStack(random: Random(42));
+        final songs = [
+          for (var i = 1; i <= 5; i++) makeSong('s$i', isLiked: true),
+        ];
+        final pl = await playlistsDao.create('Driving Mix');
+        for (final s in songs) {
+          await playlistsDao.addSong(playlistId: pl.id, song: s);
+        }
+
+        // Single-song playlist must NOT prepend a shuffle entry.
+        final soloPl = await playlistsDao.create('One Track');
+        await playlistsDao.addSong(playlistId: soloPl.id, song: songs.first);
+        final soloChildren = await handler.getChildren('playlist_${soloPl.id}');
+        expect(soloChildren.length, 1);
+        expect(soloChildren.first.id, 'ctx::playlist_${soloPl.id}::song_s1');
+
+        // Multi-song playlist, cat_liked, and cat_downloaded prepend shuffle::*.
+        for (final parentId in [
+          'playlist_${pl.id}',
+          CrAudioHandler.catLiked,
+          CrAudioHandler.catDownloaded,
+        ]) {
+          final items = await handler.getChildren(parentId);
+          expect(items.first.id, CrAudioHandler.shuffleMediaId(parentId));
+          expect(items.first.title, 'Reproducir en aleatorio');
+          expect(items.first.album, '5 canciones mezcladas');
+          expect(items.first.playable, isTrue);
+          expect(items.length, 6);
+        }
+
+        // Trigger shuffle playback from playlist browse leaf.
+        await handler.playFromMediaId('shuffle::playlist_${pl.id}');
+        await _flushMicrotasks();
+
+        expect(controller.shuffleEnabled, isTrue);
+        expect(
+          handler.playbackState.value.shuffleMode,
+          AudioServiceShuffleMode.all,
+        );
+        final activeIds = controller.snapshot.queue.map((s) => s.id).toList();
+        expect(activeIds.length, 5);
+        expect(activeIds.toSet(), {'s1', 's2', 's3', 's4', 's5'});
+        expect(activeIds, isNot(['s1', 's2', 's3', 's4', 's5']));
+        expect(
+          handler.mediaItem.value?.id,
+          'ctx::playlist_${pl.id}::song_${activeIds.first}',
+        );
+      },
+    );
+
+    test(
+      'customActionToggleShuffle and setShuffleMode toggle shuffle live, flip icon/label, and emit zero redundant mediaItem events',
+      () async {
+        createStack(random: Random(17));
+        final songs = [
+          for (var i = 1; i <= 5; i++) makeSong('s$i'),
+        ];
+        final pl = await playlistsDao.create('Auto List');
+        for (final s in songs) {
+          await playlistsDao.addSong(playlistId: pl.id, song: s);
+        }
+
+        await handler.playFromMediaId('ctx::playlist_${pl.id}::song_s1');
+        await _flushMicrotasks();
+
+        MediaControl findShuffleControl() => handler.playbackState.value.controls
+            .firstWhere(
+              (c) =>
+                  c.customAction?.name ==
+                  CrAudioHandler.customActionToggleShuffle,
+            );
+
+        expect(
+          handler.playbackState.value.systemActions,
+          contains(MediaAction.setShuffleMode),
+        );
+        expect(
+          handler.playbackState.value.shuffleMode,
+          AudioServiceShuffleMode.none,
+        );
+        expect(findShuffleControl().androidIcon, 'drawable/ic_aa_shuffle');
+        expect(findShuffleControl().label, 'Modo aleatorio');
+
+        var mediaItemEvents = 0;
+        var playbackStateEvents = 0;
+        final subMedia =
+            handler.mediaItem.skip(1).listen((_) => mediaItemEvents++);
+        final subState =
+            handler.playbackState.skip(1).listen((_) => playbackStateEvents++);
+        addTearDown(subMedia.cancel);
+        addTearDown(subState.cancel);
+
+        final sourceCountBefore = player.setAudioSourceCount;
+
+        // Toggle ON via customAction.
+        await handler.customAction(CrAudioHandler.customActionToggleShuffle);
+        await _flushMicrotasks();
+
+        expect(player.setAudioSourceCount, sourceCountBefore);
+        expect(controller.shuffleEnabled, isTrue);
+        expect(
+          handler.playbackState.value.shuffleMode,
+          AudioServiceShuffleMode.all,
+        );
+        expect(findShuffleControl().androidIcon, 'drawable/ic_aa_shuffle_on');
+        expect(findShuffleControl().label, 'Aleatorio: activado');
+        expect(mediaItemEvents, 0);
+        expect(playbackStateEvents, 1);
+
+        // Toggle OFF via setShuffleMode.
+        await handler.setShuffleMode(AudioServiceShuffleMode.none);
+        await _flushMicrotasks();
+
+        expect(player.setAudioSourceCount, sourceCountBefore);
+        expect(controller.shuffleEnabled, isFalse);
+        expect(
+          handler.playbackState.value.shuffleMode,
+          AudioServiceShuffleMode.none,
+        );
+        expect(findShuffleControl().androidIcon, 'drawable/ic_aa_shuffle');
+        expect(findShuffleControl().label, 'Modo aleatorio');
+        expect(mediaItemEvents, 0);
+        expect(playbackStateEvents, 2);
+        expect(
+          controller.snapshot.queue.map((s) => s.id).toList(),
+          ['s1', 's2', 's3', 's4', 's5'],
+        );
+
+        // Toggle ON via setShuffleMode(AudioServiceShuffleMode.all).
+        await handler.setShuffleMode(AudioServiceShuffleMode.all);
+        await _flushMicrotasks();
+
+        expect(controller.shuffleEnabled, isTrue);
+        expect(
+          handler.playbackState.value.shuffleMode,
+          AudioServiceShuffleMode.all,
+        );
+        expect(findShuffleControl().androidIcon, 'drawable/ic_aa_shuffle_on');
+        expect(mediaItemEvents, 0);
+        expect(playbackStateEvents, 3);
+      },
+    );
+
+    test(
+      'playFromSearch matching a playlist with shuffle ON starts on a shuffled order with zero repeats',
+      () async {
+        createStack(initialShuffleEnabled: true, random: Random(42));
+        final songs = [
+          for (var i = 1; i <= 5; i++) makeSong('s$i'),
+        ];
+        final pl = await playlistsDao.create('Car Vibes');
+        for (final s in songs) {
+          await playlistsDao.addSong(playlistId: pl.id, song: s);
+        }
+
+        await handler.playFromSearch('car vibes');
+        await _flushMicrotasks();
+
+        final ids = controller.snapshot.queue.map((s) => s.id).toList();
+        expect(controller.shuffleEnabled, isTrue);
+        expect(ids.length, 5);
+        expect(ids.toSet(), {'s1', 's2', 's3', 's4', 's5'});
+        expect(ids, isNot(['s1', 's2', 's3', 's4', 's5']));
+        expect(
+          handler.mediaItem.value?.id,
+          'ctx::playlist_${pl.id}::song_${ids.first}',
         );
       },
     );

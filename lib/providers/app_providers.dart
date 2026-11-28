@@ -65,12 +65,15 @@ final prefetchServiceProvider = Provider<PrefetchService>((ref) {
 final audioPlayerControllerProvider =
     ChangeNotifierProvider<AudioPlayerController>((ref) {
   final youtube = ref.watch(youtubeServiceProvider);
+  final settings = ref.watch(settingsServiceProvider);
   final controller = AudioPlayerController(
     downloadService: ref.watch(downloadServiceProvider),
     dao: ref.watch(cachedSongsDaoProvider),
     prefetchService: ref.watch(prefetchServiceProvider),
     ytDlpService: ref.watch(ytDlpServiceProvider),
     relatedFetcher: (seedId) => youtube.fetchRelated(seedId),
+    initialShuffleEnabled: settings.shuffleEnabled,
+    onShuffleChanged: settings.setShuffleEnabled,
   );
   ref.onDispose(controller.dispose);
   return controller;

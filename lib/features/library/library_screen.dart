@@ -232,6 +232,7 @@ class _SongListSection extends ConsumerWidget {
             onAction: () => context.go('/search'),
           );
         }
+        final showShuffleHeader = songs.length > 1;
         return RefreshIndicator(
           color: context.accent,
           onRefresh: () async {
@@ -239,9 +240,35 @@ class _SongListSection extends ConsumerWidget {
             await ref.read(provider.future);
           },
           child: ListView.builder(
-            itemCount: songs.length,
+            itemCount: songs.length + (showShuffleHeader ? 1 : 0),
             itemBuilder: (context, index) {
-              final s = songs[index];
+              if (showShuffleHeader && index == 0) {
+                return Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: ElevatedButton.icon(
+                      style: ElevatedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 18,
+                          vertical: 10,
+                        ),
+                      ),
+                      icon: const Icon(Icons.shuffle_rounded, size: 20),
+                      label: const Text('Aleatorio'),
+                      onPressed: () async {
+                        await ref
+                            .read(audioPlayerControllerProvider)
+                            .playShuffled(songs);
+                        if (!context.mounted) return;
+                        openPlayer(context);
+                      },
+                    ),
+                  ),
+                );
+              }
+              final songIndex = showShuffleHeader ? index - 1 : index;
+              final s = songs[songIndex];
               return SongTile(
                 song: s,
                 isCurrent: current?.id == s.id,
@@ -249,7 +276,7 @@ class _SongListSection extends ConsumerWidget {
                 onTap: () async {
                   await ref
                       .read(audioPlayerControllerProvider)
-                      .playQueue(songs, startIndex: index);
+                      .playQueue(songs, startIndex: songIndex);
                   if (!context.mounted) return;
                   openPlayer(context);
                 },
